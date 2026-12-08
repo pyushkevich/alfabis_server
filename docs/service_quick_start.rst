@@ -310,6 +310,8 @@ If you look at the "Results" tab in ITK-SNAP, this message should be visible.
 
 .. note:: If your service declares ``parameters`` in its ``service.json`` (see :ref:`refman_service_json`), your script can read the values that the user chose, with defaults filled in, as a JSON object by sending a ``GET`` request to ``/api/pro/tickets/$TICKET_ID/params``.
 
+.. note:: If your processing is split into steps that should run on different machines (e.g., a GPU step and a CPU step), declare ``stages`` in ``service.json`` and poll for tickets with ``<service_hash>:<stage>`` entries. When a step is done, upload its results and set the ticket status to ``ready`` to pass the ticket on to the next stage. See :ref:`refman_service_json`.
+
 Next, we will extract the layers identified by the different tags (target, source, source segmentation) from the workspace. We can list all of the layers with tags like this::
 
     >> INPUT_WSP=/tmp/dss_work/ticket_1/ticket_00000001.itksnap

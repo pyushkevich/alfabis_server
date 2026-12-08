@@ -100,7 +100,10 @@ create table tickets
   status text check (status in ('init','ready','claimed','success','failed','timeout','deleted')),
   /* Job parameters as a JSON object, validated against the 'parameters' list in the
      service's service.json. Defaults are filled in when the ticket becomes 'ready'. */
-  params text default null
+  params text default null,
+  /* Current processing stage, one of the 'stages' in the service's service.json;
+     null for a single-stage service. Status values apply within the stage. */
+  stage text default null
 );
 
 drop table if exists claim_history;
@@ -114,7 +117,10 @@ create table claim_history
   atime integer not null default (strftime('%s','now')),
   /* Epoch seconds at which a temporary claim lapses and the ticket returns to
      'ready'; null for a permanent claim. Only the latest claim of a ticket counts. */
-  expires integer default null
+  expires integer default null,
+  /* Stage of the ticket when it was claimed (null for a single-stage service). The
+     claim gives access to the ticket only while the ticket is in this stage. */
+  stage text default null
 );
 
 drop table if exists ticket_progress;

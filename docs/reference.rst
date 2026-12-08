@@ -44,6 +44,9 @@ Top-Level Fields
 **parameters**
   ``optional`` A list of parameters (options) that the user can set when running your service. See below.
 
+**stages**
+  ``optional`` A list of processing stages, for a service whose tickets are processed in several steps by different providers. See below.
+
 Tags Directive
 --------------
 
@@ -154,6 +157,42 @@ The client sets the values while the ticket is in the ``init`` state, by sending
 After claiming the ticket, your service reads the values as a JSON object by sending a ``GET`` request to ``/api/pro/tickets/<ticket_id>/params``, for example ``{"corr_mode": "shape", "flip": false, "iterations": 100}``.
 
 
+Stages Directive
+----------------
+
+Most services process a ticket in one step. Some work is better split into several stages that run on different machines, for example a segmentation stage that needs a GPU followed by a post-processing stage that runs on a CPU. Such a service lists its stages, in the order in which they run
+
+.. code-block:: json
+
+    {
+      "stages": [
+        { "name": "gpu", "displayname": "Segmentation (GPU)" },
+        { "name": "cpu", "displayname": "Post-processing" }
+      ]
+    }
+
+**name**
+  The unique name of the stage. It must start with a letter or an underscore and may contain only letters, digits, underscores and dashes.
+
+**displayname**, **hint**
+  ``optional`` A label and a longer description of the stage.
+
+A service without ``stages`` has a single stage and works as before.
+
+How stages work
+~~~~~~~~~~~~~~~
+
+When the user submits a ticket, it enters the first stage in the ``ready`` state. The ticket statuses (``ready``, ``claimed``, ``success``, ...) apply within the current stage, which is shown in the ``stage`` field of the ticket detail.
+
+* **Selecting stages.** In the ``services`` parameter of ``/api/pro/services/available`` and ``/api/pro/services/claims``, each entry is either a service hash, which matches tickets in any stage of the service, or ``<hash>:<stage>``, which matches only tickets in that stage. For example, a GPU machine might poll with ``services=<hash>:gpu`` and a CPU machine with ``services=<hash>:cpu``. ``/api/pro/services/<hash>/claims`` takes an optional ``stage`` parameter.
+* **Learning the stage.** In CSV output, ``/api/pro/services/available`` and ``/api/pro/services/claims`` add a ``stage`` column at the end only if the request includes ``with_stage=1``, so that older clients keep working. JSON output (``format=json``) always includes ``stage``. A provider that polls with a plain service hash should ask for the stage, so it knows which step to run.
+* **Finishing a stage.** When a provider finishes a stage that is not the last one, it uploads its results as usual and sets the ticket status to ``ready`` (``POST /api/pro/tickets/<ticket_id>/status`` with ``status=ready``). The server moves the uploaded results to a separate area for that stage, puts the ticket in the next stage and returns it to the queue. The provider loses access to the ticket at this point. Setting ``ready`` in the last stage is an error. A provider can end the ticket with ``success`` or ``failed`` in any stage.
+* **Reading earlier results.** A provider that has claimed the ticket in a later stage lists the results of an earlier stage with ``GET /api/pro/tickets/<ticket_id>/files/stages/<stage>``, and downloads them with ``GET /api/pro/tickets/<ticket_id>/files/stages/<stage>/<file_index>``. It can also download the user's input as usual. Only the results uploaded in the last stage are returned to the user.
+* **Progress.** Providers report progress from 0 to 1 within the current stage. The server scales it so that each stage takes an equal share of the progress shown to the user.
+* **Retry.** Retrying a failed ticket returns it to the first stage and erases the results of all stages.
+* **Temporary claims.** A temporary claim is tied to the stage in which it was made. If a job's temporary claim lapses and another provider then completes that stage, the job can no longer claim the ticket with ``/api/pro/tickets/<ticket_id>/claim``.
+
+
 DSS REST API
 ============
 This section describes the RESTful API for the DSS middleware server.
@@ -261,6 +300,10 @@ ProviderTicketFilesAPI
 /api/pro/tickets/(\d+)/files/(input|results)/(\d+)
 --------------------------------------------------
 ProviderTicketFileDownloadAPI
+
+/api/pro/tickets/(\d+)/files/stages/(stage)[/(\d+)]
+------------------------------------------------------
+GET: List, or download, the results of an earlier stage of a multi-stage ticket (see Stages Directive)
 
 /api/pro/tickets/(\d+)/claim
 ----------------------------
