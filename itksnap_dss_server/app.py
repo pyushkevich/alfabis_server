@@ -114,6 +114,8 @@ urls = (
   r"/api/pro/services/available", "ProviderMultipleServiceAvailableAPI",
   r"/api/pro/tickets/(\d+)/files/(input|results)", "ProviderTicketFilesAPI",
   r"/api/pro/tickets/(\d+)/files/(input|results)/(\d+)", "ProviderTicketFileDownloadAPI",
+  r"/api/pro/tickets/(\d+)/files/stages/([A-Za-z_][A-Za-z0-9_\-]*)", "ProviderTicketStageFilesAPI",
+  r"/api/pro/tickets/(\d+)/files/stages/([A-Za-z_][A-Za-z0-9_\-]*)/(\d+)", "ProviderTicketStageFilesAPI",
   r"/api/pro/tickets/(\d+)/claim", "ProviderTicketClaimAPI",
   r"/api/pro/tickets/(\d+)/status", "ProviderTicketStatusAPI",
   r"/api/pro/tickets/(\d+)/(error|warning|info|log)", "ProviderTicketLogAPI",
@@ -645,16 +647,18 @@ class TicketLogic:
     res = db.select("tickets",where="id=$self.ticket_id", vars=locals())
     return bool(res) and (res[0].status != 'deleted')
 
-  # Check that the specified provider holds the ticket's most recent claim, and
-  # that the claim has not expired. A provider whose temporary claim lapsed (or
-  # whose ticket was then claimed by someone else) no longer has access.
+  # Check that the specified provider holds the ticket's most recent claim, that the
+  # claim has not expired, and that it was made for the ticket's current stage. A
+  # provider whose temporary claim lapsed (or whose ticket was then claimed by someone
+  # else), or that moved the ticket on to the next stage, no longer has access.
   def check_provider_claimed(self, user_id):
     now = int(time.time())
     res = db.query(
       "select id from claim_history "
       "where id = (select max(id) from claim_history where ticket_id = $self.ticket_id) "
       "  and puser_id = $user_id "
-      "  and (expires is null or expires > $now)",
+      "  and (expires is null or expires > $now) "
+      "  and stage is (select stage from tickets where id = $self.ticket_id)",
       vars=locals());
     return bool(res)
 
@@ -672,6 +676,47 @@ class TicketLogic:
 
       # Return the new status
       return db.select("tickets", where="id=$self.ticket_id", vars=locals())[0].status;
+
+  # The ticket's current stage (None for a single-stage service)
+  def get_stage(self):
+    return db.select("tickets", what="stage", where="id=$self.ticket_id", vars=locals())[0].stage
+
+  # The StageSpec of this ticket's service
+  def get_stage_spec(self):
+    githash = db.select('tickets', what='service_githash', where='id=$self.ticket_id',
+                        vars=locals())[0].service_githash
+    return StageSpec.for_service(githash)
+
+  # Put the ticket in the first stage of its service and in the 'ready' state. Used
+  # when the consumer submits the ticket and when it is retried.
+  def queue_first_stage(self):
+    first = self.get_stage_spec().first()
+    with db.transaction():
+      db.update("tickets", where="id = $self.ticket_id", stage=first, vars=locals())
+      return self.set_status("ready")
+
+  # Called by the provider that finished the current stage: moves the current
+  # results to stages/<stage>, where providers of later stages can read them, puts
+  # the ticket in the next stage and returns it to 'ready'. Raises ValueError if
+  # there is no next stage.
+  def advance_stage(self):
+    stage = self.get_stage()
+    next_stage = self.get_stage_spec().next(stage)
+    if next_stage is None:
+      raise ValueError("Ticket %s is in its last stage" % self.ticket_id)
+
+    with db.transaction():
+      db.update("tickets", where="id = $self.ticket_id", stage=next_stage, vars=locals())
+      db.delete("ticket_progress", where="ticket_id=$self.ticket_id", vars=locals())
+      new_status = self.set_status("ready")
+
+      stage_dir = self.get_filedir("stages/%s" % stage)
+      shutil.rmtree(stage_dir)
+      results_dir = self.get_filedir("results")
+      shutil.move(results_dir, stage_dir)
+
+      self.append_log("info", "Stage %s completed, ticket queued for stage %s" % (stage, next_stage))
+      return new_status
 
 
   # Add a message to the ticket log
@@ -707,16 +752,17 @@ class TicketLogic:
         "  order by atime",
         vars=locals());
 
-  # Measure the total progress for a ticket
+  # Measure the total progress for a ticket. Providers report progress from 0 to 1
+  # within the current stage; for a multi-stage service, stage k of n maps to the
+  # range [k/n, (k+1)/n] of the total.
   def total_progress(self):
     res = db.query(
       "select max(0, coalesce(sum((chunk_end-chunk_start) * progress), 0)) as x from ticket_progress "
       "where ticket_id=$self.ticket_id",
       vars=locals())
-    if res:
-      return float(res[0].x)
-    else:
-      return 0
+    x = float(res[0].x) if res else 0.0
+    (k, n) = self.get_stage_spec().position(self.get_stage())
+    return (k + x) / n
 
   # Measure the total progress for a ticket
   def queue_position(self):
@@ -822,7 +868,7 @@ class TicketLogic:
     new_status = self.set_status("deleted")
 
     # Empty the directory for this ticket (in case it exists from a previous DB)
-    for area in ('input','results'):
+    for area in ('input','results','stages'):
       self.erase_dir(area)
 
     # Clear the attachments
@@ -833,11 +879,12 @@ class TicketLogic:
   # Retry ticket
   def retry(self):
 
-    # Mark the ticket as being ready again
-    new_status = self.set_status("ready")
+    # Mark the ticket as being ready again, in the first stage
+    new_status = self.queue_first_stage()
 
-    # Empty the results directory for the ticket (just in case)
+    # Empty the results of all stages
     self.erase_dir("results")
+    self.erase_dir("stages")
 
     # Make a log entry
     self.append_log("info", "Retrying ticket")
@@ -900,6 +947,9 @@ class TicketLogic:
 
     # Get the status of this ticket
     qr['status'] = db.select('tickets', where='id=$self.ticket_id', vars=locals())[0].status;
+
+    # Current stage (null for a single-stage service)
+    qr['stage'] = self.get_stage()
 
     # Job parameters
     qr['params'] = self.get_params()
@@ -1048,6 +1098,18 @@ class ProviderServiceLogic:
 
 
 # Logic around claiming tickets and scheduling
+# SQL condition on the 'tickets' table matching any of the given (githash, stage)
+# pairs; a stage of None matches every stage of that service
+def service_stage_filter(service_stage_list):
+  clauses = []
+  for (githash, stage) in service_stage_list:
+    if stage is None:
+      clauses.append(web.reparam("service_githash = $githash", locals()))
+    else:
+      clauses.append(web.reparam("(service_githash = $githash and stage = $stage)", locals()))
+  return web.SQLQuery("(") + web.SQLQuery.join(clauses, " or ") + web.SQLQuery(") ")
+
+
 class ClaimLogic:
 
   def __init__(self, user_id, provider_name, provider_code):
@@ -1084,12 +1146,14 @@ class ClaimLogic:
   @staticmethod
   def record_claim(ticket_id, user_id, provider_name, provider_code, timeout):
     expires = int(time.time()) + timeout if timeout is not None else None
+    stage = TicketLogic(ticket_id).get_stage()
     db.insert("claim_history",
               ticket_id=ticket_id,
               provider=provider_name,
               provider_code=provider_code,
               puser_id=user_id,
-              expires=expires)
+              expires=expires,
+              stage=stage)
 
     tl = TicketLogic(ticket_id)
     tl.set_status("claimed")
@@ -1109,7 +1173,10 @@ class ClaimLogic:
   #     took it): the ticket is claimed anew.
   # Fails if the ticket is permanently claimed (by anyone, including this caller,
   # so that only one job can start working on a ticket), temporarily claimed by
-  # another provider instance, or in any other state. Returns True on success.
+  # another provider instance, or in any other state. It also fails if this provider
+  # instance claimed the ticket before, in a different stage than the ticket is in
+  # now: the job was queued for a stage that someone else has since completed.
+  # Returns True on success.
   def renew_claim(self, ticket_id, timeout):
     with db.transaction():
       ClaimLogic.release_expired_claims()
@@ -1142,6 +1209,11 @@ class ClaimLogic:
       res = db.query(
         "update tickets set status = 'claimed' "
         "where id = $ticket_id and status = 'ready' "
+        "  and not exists (select 1 from claim_history C "
+        "    where C.id = (select max(id) from claim_history "
+        "                  where ticket_id = $ticket_id and puser_id = $user_id "
+        "                    and provider = $provider_name and provider_code = $provider_code) "
+        "      and C.stage is not tickets.stage) "
         "returning id", vars=locals())
       if res:
         ClaimLogic.record_claim(ticket_id, user_id, provider_name, provider_code, timeout)
@@ -1149,15 +1221,19 @@ class ClaimLogic:
 
       return False
 
-  def claim_multiservice(self, service_githash_list, timeout=None):
+  # Claim the highest-priority 'ready' ticket among the given services. The list
+  # holds (githash, stage) pairs, where stage None matches every stage (see
+  # ProviderAPIBase.get_service_stage_list).
+  def claim_multiservice(self, service_stage_list, timeout=None):
 
-    # Put the services back together into a SQL passable string
-    svc_sql =  ",".join("'{0}'".format(w) for w in service_githash_list)
+    svc_filter = service_stage_filter(service_stage_list)
+    githash_list = [g for (g, stage) in service_stage_list]
 
     with db.transaction():
 
       # Update the ping on all services
-      db.query("update services set pingtime=(strftime('%%s','now')) where githash in (%s)" % svc_sql)
+      db.update("services", where="githash in $githash_list",
+                pingtime=web.SQLLiteral("strftime('%s','now')"), vars=locals())
 
       # Return any tickets with lapsed temporary claims to the queue
       ClaimLogic.release_expired_claims()
@@ -1168,12 +1244,12 @@ class ClaimLogic:
       # TODO: we need some sort of a fair scheduling scheme. The current scheme is
       # pretty ridiculous
       res = db.query(
-        "update tickets set status = 'claimed' "
-        "where id = (select id from tickets "
-        "            where service_githash in (%s) and status = 'ready' "
-        "            order by id asc limit 1) "
-        "  and status = 'ready' "
-        "returning id" % svc_sql)
+        web.SQLQuery("update tickets set status = 'claimed' "
+                     "where id = (select id from tickets "
+                     "            where status = 'ready' and ") + svc_filter +
+        web.SQLQuery("            order by id asc limit 1) "
+                     "  and status = 'ready' "
+                     "returning id"))
 
       # Nothing returned? Means there are no ready tickets
       if not res:
@@ -1205,7 +1281,7 @@ class ServiceLogic:
       vars=locals());
     return bool(res)
 
-  def claim_ticket(self, user_id, provider_name, provider_code, timeout=None):
+  def claim_ticket(self, user_id, provider_name, provider_code, timeout=None, stage=None):
 
     # Create a transaction because this operation must be atomic
     with db.transaction():
@@ -1225,6 +1301,7 @@ class ServiceLogic:
           "update tickets set status = 'claimed' "
           "where id = (select id from tickets "
           "            where service_githash = $self.service_githash and status = 'ready' "
+          "              and ($stage is null or stage = $stage) "
           "            order by id asc limit 1) "
           "  and status = 'ready' "
           "returning id", vars=locals());
@@ -1365,6 +1442,55 @@ class ParameterSpec:
       elif p.get('required', True):
         raise ValueError("required parameter '%s' has not been set" % name)
     return out
+
+
+# Processing stages declared by a service in the optional 'stages' list of its
+# service.json, e.g. a GPU stage followed by a CPU stage that are handled by different
+# providers. Each entry has a 'name' and optionally 'displayname' and 'hint'. Stages run
+# in the order listed. A service without 'stages' has a single unnamed stage, and its
+# tickets have a null stage.
+class StageSpec:
+
+  NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_\-]*$')
+
+  # Check the declaration (raises ValueError) and keep the list of stage names
+  def __init__(self, stage_list):
+    if stage_list is None:
+      stage_list = []
+    if not isinstance(stage_list, list):
+      raise ValueError("'stages' must be a list")
+    self.names = []
+    for s in stage_list:
+      name = s.get('name') if isinstance(s, dict) else None
+      if not isinstance(name, str) or not self.NAME_RE.match(name):
+        raise ValueError("invalid stage name %r" % (name,))
+      if name in self.names:
+        raise ValueError("duplicate stage name '%s'" % name)
+      self.names.append(name)
+
+  @staticmethod
+  def for_service(githash):
+    res = list(db.select("services", what="json", where="githash=$githash", vars=locals()))
+    if not res:
+      raise ValueError("service %s not found" % githash)
+    return StageSpec(json.loads(res[0].json).get('stages'))
+
+  # The stage a ticket starts in (None for a single-stage service)
+  def first(self):
+    return self.names[0] if self.names else None
+
+  # The stage after the given one, or None if it is the last one
+  def next(self, stage):
+    if stage not in self.names:
+      return None
+    i = self.names.index(stage)
+    return self.names[i+1] if i + 1 < len(self.names) else None
+
+  # Position of the stage and number of stages, used to scale progress
+  def position(self, stage):
+    if stage in self.names:
+      return (self.names.index(stage), len(self.names))
+    return (0, 1)
 
 
 # =====================
@@ -1699,7 +1825,7 @@ class TicketsAPI (TicketsAPIBase):
     db.insert("ticket_history", ticket_id = ticket_id, status = "init")
 
     # Empty the directory for this ticket (in case it exists from a previous DB)
-    for area in ('input','results'):
+    for area in ('input','results','stages'):
       TicketLogic(ticket_id).erase_dir(area)
 
     return ticket_id
@@ -1779,7 +1905,7 @@ class TicketStatusAPI (TicketsAPIBase):
 
       with db.transaction():
         tl.set_params(params)
-        rtn_status = tl.set_status(new_status)
+        rtn_status = tl.queue_first_stage()
         tl.append_log("info", "Ticket received and queued for processing")
         return rtn_status
 
@@ -2005,6 +2131,37 @@ class ProviderAPIBase(AbstractAPI):
       self.raise_badrequest("Parameter 'timeout' must be a positive integer")
     return timeout
 
+  # Check that the given stage exists in the service (None is always allowed)
+  def check_stage(self, githash, stage):
+    if stage is not None and stage not in StageSpec.for_service(githash).names:
+      self.raise_badrequest("Service %s has no stage %s" % (githash, stage))
+
+  # Parse the 'services' parameter: a comma-separated list where each entry is a
+  # service githash, matching every stage of the service, or githash:stage, matching
+  # only that stage. Checks that the caller provides each service and that each
+  # stage exists. Returns a list of (githash, stage) pairs, stage None for any stage.
+  def get_service_stage_list(self):
+    if "services" not in web.input():
+      self.raise_badrequest("Missing 'services' parameter")
+
+    result = []
+    for entry in web.input().services.split(','):
+      (githash, sep, stage) = entry.partition(':')
+      stage = stage if sep else None
+      self.check_service_access_by_githash(githash)
+      self.check_stage(githash, stage)
+      result.append((githash, stage))
+    return result
+
+  # Output fields of the claim and available endpoints, plus 'stage'. In CSV the stage
+  # column is only added if the caller asks for it with with_stage=1, because existing
+  # clients (e.g. the itksnap-dss Python package) break on an extra CSV column.
+  def fields_with_stage(self, fields):
+    inp = web.input()
+    if inp.get('format') == 'json' or inp.get('with_stage') in ('1', 'true'):
+      return fields + ['stage']
+    return fields
+
 
 
 
@@ -2061,9 +2218,13 @@ class ProviderServiceClaimsAPI (ProviderAPIBase):
     # Optional: claim only temporarily, for this many seconds
     timeout = self.get_claim_timeout()
 
+    # Optional: claim only a ticket in this stage
+    stage = web.input().get('stage') or None
+    self.check_stage(service_githash, stage)
+
     # Try to claim the ticket
     ticket_id = ServiceLogic(service_githash).claim_ticket(
-      sess.user_id, provider_name, provider_code, timeout)
+      sess.user_id, provider_name, provider_code, timeout, stage)
 
     # If there is no ticket to claim, we return 0, this is more meaningful than
     # a bad request header
@@ -2075,17 +2236,12 @@ class ProviderServiceClaimsAPI (ProviderAPIBase):
 
 class ProviderMultipleServiceClaimsAPI (ProviderAPIBase):
 
-  # The caller passes in a comma-separated list of services. The server returns the 
-  # ticket ID, service name and service git-hash that was selected for servicing
+  # The caller passes in a comma-separated list of services, each optionally limited
+  # to one stage (githash:stage; see get_service_stage_list). The server returns the
+  # ticket ID, service git-hash, status and stage of the claimed ticket.
   def POST(self):
 
-    if "services" not in web.input():
-      self.raise_badrequest("Missing 'services' parameter")
-
-    # Split services on the comma and add to query string
-    svclist = web.input().services.split(',')
-    for svc in svclist:
-      self.check_service_access_by_githash(svc)
+    svclist = self.get_service_stage_list()
 
     # Get the provider info
     (provider_name, provider_code) = self.get_provider_info()
@@ -2096,7 +2252,7 @@ class ProviderMultipleServiceClaimsAPI (ProviderAPIBase):
     # Call the business logic method
     qresult = ClaimLogic(sess.user_id, provider_name, provider_code).claim_multiservice(svclist, timeout)
     if qresult is not None:
-      return query_as_reqfmt(qresult, ['id', 'service_githash', 'status'])
+      return query_as_reqfmt(qresult, self.fields_with_stage(['id', 'service_githash', 'status']))
 
 
 class ProviderTicketClaimAPI (ProviderAPIBase):
@@ -2129,31 +2285,30 @@ class ProviderMultipleServiceAvailableAPI (ProviderAPIBase):
   # anything. This lets a provider allocate resources (e.g., a GPU) before claiming,
   # while leaving the tickets in the queue. There is no reservation: by the time the
   # provider claims, another provider may have taken the ticket.
+  # Each service may be limited to one stage (githash:stage), and the output has one
+  # line per service and stage.
   def POST(self):
 
-    if "services" not in web.input():
-      self.raise_badrequest("Missing 'services' parameter")
-
-    svclist = web.input().services.split(',')
-    for svc in svclist:
-      self.check_service_access_by_githash(svc)
+    svclist = self.get_service_stage_list()
+    githash_list = [g for (g, stage) in svclist]
 
     # Polling for work counts as the provider being alive, same as claiming
-    db.update("services", where="githash in $svclist",
+    db.update("services", where="githash in $githash_list",
               pingtime=web.SQLLiteral("strftime('%s','now')"), vars=locals())
 
     # Tickets whose temporary claims lapsed count as available again
     ClaimLogic.release_expired_claims()
 
     qresult = db.query(
-      "select T.service_githash, S.name as service_name, count(*) as ready_tickets "
-      "from tickets T join services S on S.githash = T.service_githash "
-      "where T.status = 'ready' and T.service_githash in $svclist "
-      "group by T.service_githash, S.name "
-      "order by min(T.id) asc",
-      vars=locals())
+      web.SQLQuery(
+        "select T.service_githash, S.name as service_name, count(*) as ready_tickets, T.stage "
+        "from tickets T join services S on S.githash = T.service_githash "
+        "where T.status = 'ready' and ") + service_stage_filter(svclist) +
+      web.SQLQuery(
+        "group by T.service_githash, S.name, T.stage "
+        "order by min(T.id) asc"))
 
-    return query_as_reqfmt(qresult, ['service_githash', 'service_name', 'ready_tickets'])
+    return query_as_reqfmt(qresult, self.fields_with_stage(['service_githash', 'service_name', 'ready_tickets']))
 
 
 class ProviderTicketStatusAPI (ProviderAPIBase):
@@ -2175,6 +2330,13 @@ class ProviderTicketStatusAPI (ProviderAPIBase):
 
     # Get the new desired status
     new_status = web.input().status
+
+    # 'ready' means that the current stage is done: the ticket moves to the next stage
+    if new_status == "ready":
+      try:
+        return TicketLogic(ticket_id).advance_stage()
+      except ValueError as e:
+        self.raise_badrequest(str(e))
 
     # Check if the current status is appropriate for the new status
     if new_status not in ["failed", "success"]:
@@ -2224,6 +2386,35 @@ class ProviderTicketFilesAPI (ProviderAPIBase):
 
     except:
       raise web.badrequest()
+
+
+# Read-only access to the results of an earlier stage of a multi-stage ticket
+class ProviderTicketStageFilesAPI (ProviderAPIBase):
+
+  # Check that the ticket is claimed and that the stage comes before the current one
+  def check_stage_area(self, ticket_id, stage):
+    self.check_ticket_claimed(ticket_id)
+    tl = TicketLogic(ticket_id)
+    names = tl.get_stage_spec().names
+    current = tl.get_stage()
+    if stage not in names or current not in names or names.index(stage) >= names.index(current):
+      self.raise_badrequest("Stage %s of ticket %s has no results" % (stage, ticket_id))
+    return tl
+
+  # List the files of the stage
+  def GET(self, ticket_id, stage, file_index=None):
+    tl = self.check_stage_area(ticket_id, stage)
+    if file_index is None:
+      web.header('Content-Type','text/csv')
+      return tl.list_files("stages/%s" % stage)
+
+    filename = get_indexed_file(tl.get_filedir("stages/%s" % stage), int(file_index))
+    if filename is None:
+      self.raise_badrequest("File %s does not exist for ticket %s" % (file_index, ticket_id))
+    web.header("Content-Disposition", "attachment; filename=\"%s\"" % os.path.basename(filename))
+    web.header("Content-Type", "application/octet-stream")
+    web.header("Content-transfer-encoding","binary")
+    return open(filename, "rb").read()
 
 
 class ProviderTicketFileDownloadAPI (ProviderAPIBase):
@@ -2512,6 +2703,12 @@ class AdminProviderServicesAPI(AdminAbstractAPI):
     except ValueError as e:
       self.raise_badrequest("Invalid parameters in service.json: %s" % e)
 
+    # Check the declaration of stages, if any
+    try:
+      StageSpec(j.get('stages'))
+    except ValueError as e:
+      self.raise_badrequest("Invalid stages in service.json: %s" % e)
+
     # Check if the service clashes with an existing service. In that case
     # we reject this update
     q_clash=db.query(
@@ -2577,7 +2774,7 @@ class AdminTicketsAPI(AdminAbstractAPI):
 
     # Select from the database
     qresult = db.query(
-      "select T.id, T.status, U.email, "
+      "select T.id, T.status, T.stage, U.email, "
       "       case when S.name is null then T.service_githash else S.name end as service, "
       "       round((max(TH.atime) - min(TH.atime)) / 60.0) as duration  "
       "from tickets T "
@@ -2585,10 +2782,10 @@ class AdminTicketsAPI(AdminAbstractAPI):
       "       left join users U on T.user_id = U.id "
       "       left join ticket_history TH on T.id = TH.ticket_id "
       "where T.status != 'deleted' "
-      "group by T.id, T.status, U.email, service "
+      "group by T.id, T.status, T.stage, U.email, service "
       "order by T.id");
 
-    return query_as_reqfmt(qresult, ['id','email','service','status','duration'])
+    return query_as_reqfmt(qresult, ['id','email','service','status','duration','stage'])
 
 
 class AdminPurgeTicketsAPI(AdminAbstractAPI):

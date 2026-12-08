@@ -81,7 +81,8 @@ def test_available_json_format(server, consumer, provider_setup):
     )
     assert r.status_code == 200
     assert r.json()["result"] == [
-        {"service_githash": githash, "service_name": service_name, "ready_tickets": 1}
+        {"service_githash": githash, "service_name": service_name, "ready_tickets": 1,
+         "stage": None}
     ]
 
 
