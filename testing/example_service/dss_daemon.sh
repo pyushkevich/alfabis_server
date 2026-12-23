@@ -86,7 +86,7 @@ while [[ true ]]; do
 
   # Run the actual neck cutting script
   /bin/bash trim_neck_rf.sh -d -w $WORKDIR/tmpfiles -m $WORKDIR/mask.nii.gz $T1_NII $WORKDIR/trim.nii.gz \
-    > $WORKDIR/output.txt 2&>1
+    > $WORKDIR/output.txt 2>&1
 
   # If script failed then fail and send log files as the attachment
   if [[ $? -ne 0 ]]; then

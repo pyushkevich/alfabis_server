@@ -156,6 +156,13 @@ The client sets the values while the ticket is in the ``init`` state, by sending
 
 After claiming the ticket, your service reads the values as a JSON object by sending a ``GET`` request to ``/api/pro/tickets/<ticket_id>/params``, for example ``{"corr_mode": "shape", "flip": false, "iterations": 100}``.
 
+With ``itksnap-wt`` (ITK-SNAP 4.6.2 or later), the same is done as follows:
+
+* ``-dss-tickets-create <service> [name=value ...]`` submits a ticket with the parameters listed after the service. The values are sent as strings, and the server converts them to the declared types.
+* ``-dss-tickets-get-params <ticket_id>`` prints the parameters of your own ticket as a JSON object.
+* ``-dssp-tickets-get-params <ticket_id>`` prints the parameters of a ticket you have claimed as a JSON object.
+* ``-dssp-tickets-get-param <ticket_id> <name>`` prints one value, which is convenient in shell scripts. It exits with code 1 if the parameter is not set.
+
 
 Stages Directive
 ----------------
@@ -191,6 +198,27 @@ When the user submits a ticket, it enters the first stage in the ``ready`` state
 * **Progress.** Providers report progress from 0 to 1 within the current stage. The server scales it so that each stage takes an equal share of the progress shown to the user.
 * **Retry.** Retrying a failed ticket returns it to the first stage and erases the results of all stages.
 * **Temporary claims.** A temporary claim is tied to the stage in which it was made. If a job's temporary claim lapses and another provider then completes that stage, the job can no longer claim the ticket with ``/api/pro/tickets/<ticket_id>/claim``.
+
+With ``itksnap-wt`` (ITK-SNAP 4.6.2 or later), a two-stage service might be run as follows. ``-dssp-services-claim`` and ``-dssp-services-available`` accept ``<hash>:<stage>`` entries, and for a multi-stage service they print the stage as an extra last column.
+
+.. code-block:: bash
+
+    # On the GPU machine: claim a ticket in stage 'gpu' and get the user's input
+    itksnap-wt -P -dssp-services-claim $GITHASH:gpu testlab gpu_1 > claim.txt
+    TICKET_ID=$(awk '{print $1}' claim.txt)
+    itksnap-wt -dssp-tickets-download $TICKET_ID $WORKDIR/input
+
+    # ... run the GPU step, then pass its results on to the next stage
+    itksnap-wt -dssp-tickets-upload-files $TICKET_ID $WORKDIR/seg_raw.nii.gz
+    itksnap-wt -dssp-tickets-stage-done $TICKET_ID
+
+    # On the CPU machine: claim the ticket in stage 'cpu', get the results of
+    # stage 'gpu', and finish the ticket as usual
+    itksnap-wt -P -dssp-services-claim $GITHASH:cpu testlab cpu_1 > claim.txt
+    TICKET_ID=$(awk '{print $1}' claim.txt)
+    itksnap-wt -dssp-tickets-download-stage $TICKET_ID gpu $WORKDIR/from_gpu
+    itksnap-wt -i $RESULT_WSP -dssp-tickets-upload $TICKET_ID
+    itksnap-wt -dssp-tickets-success $TICKET_ID
 
 
 DSS REST API
