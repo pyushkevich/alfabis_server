@@ -6,7 +6,7 @@ This quick start guide walks you through creating a new service from scratch. We
 
 Prerequisites
 =============
-* `ITK-SNAP <itksnap.org>`_ 3.8 or later;
+* `ITK-SNAP <itksnap.org>`_ 3.8 or later. The ``itksnap-wt`` commands for job parameters, temporary claims and stages require ITK-SNAP 4.6.2 or later;
 * `Docker <www.docker.com>`_;
 * Familiarity with Bash scripting;
 * A `GitHub <www.github.com>`_ account and basic Git familiarity.
@@ -144,10 +144,26 @@ The file ``service.json`` is used to explain to the users what kind of input the
           "hint": "The segmentation of the source image",
           "required": true
         }
+      ],
+      "parameters": [
+        {
+          "name": "metric",
+          "displayname": "Image similarity metric",
+          "hint": "NCC works for most pairs of images. Use NMI for images of different modalities.",
+          "type": "choice",
+          "default": "NCC",
+          "choices": [
+            { "name": "NCC", "displayname": "Normalized cross-correlation" },
+            { "name": "NMI", "displayname": "Normalized mutual information" },
+            { "name": "SSD", "displayname": "Sum of squared differences" }
+          ]
+        }
       ]
-    }    
+    }
 
 The first part of the ``service.json`` file describes the service at various levels of detail. Additional keywords you can include in a real service are ``citation`` and ``url``. A very important part of the file is the ``tags`` directive. It specifies what kinds of images must be passed in to your pipeline. The ``tags`` directive in this example specifies that the ITK-SNAP workspace passed in to your pipeline must contain an anatomical image (e.g., an MRI) and a segmentation image. Later, in your script, you will use these tag names to extract these images from the workspace.
+
+The ``parameters`` directive is optional. It lists the options that the user can set when submitting a ticket. Here there is one, the image similarity metric used for registration, with ``NCC`` as the default. Later, your script will read the value that the user chose.
 
 .. note:: See the reference manual for details on :ref:`refman_service_json`.
 
@@ -277,9 +293,19 @@ The "useful" output of this command is on the line that starts with ``1>``. In g
 
 .. note:: You can call ``-dssp-services-claim`` with a comma-separated list of service hash codes. In this case, the DSS server will return the highest-priority ticket across all these services. You can use the second field in the output of ``-dssp-services-claim`` to figure out which service that ticket belongs to.
 
-.. note:: If your provider needs to acquire a resource (such as a GPU) before it can process a ticket, it can first ask which services have tickets waiting, without claiming any of them, by sending a ``POST`` request to ``/api/pro/services/available`` with the same comma-separated ``services`` parameter. The server returns one line per service that has tickets ready to claim, in the order in which they would be claimed, with the service hash code, the service name, and the number of ready tickets. The tickets stay in the queue, so another provider may claim them before you do. Once the resource is ready, claim as usual and handle the case where no ticket is returned.
+.. note:: If your provider needs to acquire a resource (such as a GPU) before it can process a ticket, it can first ask which services have tickets waiting, without claiming any of them, with ``itksnap-wt -dssp-services-available <service_hash_list>``. The command prints one line per service that has tickets ready to claim, in the order in which they would be claimed, with the service hash code, the service name, and the number of ready tickets. It exits with code 1 if there are none. The tickets stay in the queue, so another provider may claim them before you do. Once the resource is ready, claim as usual and handle the case where no ticket is returned.
 
-.. note:: If your provider hands tickets to a batch queue such as SLURM, where a job may not start right away, it can claim a ticket *temporarily* by adding a ``timeout`` parameter (in seconds) to the claim request, e.g. ``timeout=60``. If the claim is not renewed before the timeout runs out, the ticket returns to the queue, and other providers can claim it. The first thing your job should do when it starts is to claim the ticket for good, by sending a ``POST`` request to ``/api/pro/tickets/<ticket_id>/claim`` with the same ``provider`` and ``code`` parameters that were used for the temporary claim (to extend the temporary claim instead, include ``timeout`` in that request as well). This succeeds if your temporary claim is still live, or if it has expired but the ticket is back in the queue and nobody else has claimed it. It fails (HTTP 400) if the ticket has already been claimed for good, even by you (so if the same ticket is queued twice, only one job will work on it), if another provider instance holds a temporary claim on it, or if the ticket is finished. If it fails, the job must exit without touching the ticket. A provider whose claim has expired can no longer download files, post logs or progress, or set the status of that ticket.
+.. note:: If your provider hands tickets to a batch queue such as SLURM, where a job may not start right away, it can claim a ticket *temporarily*. The ticket returns to the queue, where other providers can claim it, unless the claim is made permanent before it runs out. Claim with ``-dssp-services-claim-temp``, which takes the duration of the claim in seconds after the usual arguments, and have the job make the claim permanent with ``-dssp-tickets-claim`` as the first thing it does::
+
+    # On the machine that submits jobs: claim for 10 minutes and queue the job
+    itksnap-wt -P -dssp-services-claim-temp $GITHASH testlab instance_1 600 > claim.txt \
+      && sbatch my_job.sh $(awk '{print $1}' claim.txt)
+
+    # At the start of my_job.sh: claim the ticket for good, or leave it alone
+    TICKET_ID=$1
+    itksnap-wt -dssp-tickets-claim $TICKET_ID testlab instance_1 || exit 0
+
+  ``-dssp-tickets-claim`` must be given the same provider and instance id as the temporary claim. It succeeds if your temporary claim is still live, or if it has expired but the ticket is back in the queue and nobody else has claimed it. It exits with code 1 if the ticket has already been claimed for good, even by you (so if the same ticket is queued twice, only one job will work on it), if another provider instance holds a temporary claim on it, or if the ticket is finished. In that case the job must exit without touching the ticket. To extend the temporary claim instead of making it permanent, add a duration in seconds as the last argument. A provider whose claim has expired can no longer download files, post logs or progress, or set the status of that ticket.
 
 Downloading Ticket Workspace
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -308,9 +334,7 @@ We can now send a message to the user letting them know that we have downloaded 
 
 If you look at the "Results" tab in ITK-SNAP, this message should be visible.
 
-.. note:: If your service declares ``parameters`` in its ``service.json`` (see :ref:`refman_service_json`), your script can read the values that the user chose, with defaults filled in, as a JSON object by sending a ``GET`` request to ``/api/pro/tickets/$TICKET_ID/params``.
-
-.. note:: If your processing is split into steps that should run on different machines (e.g., a GPU step and a CPU step), declare ``stages`` in ``service.json`` and poll for tickets with ``<service_hash>:<stage>`` entries. When a step is done, upload its results and set the ticket status to ``ready`` to pass the ticket on to the next stage. See :ref:`refman_service_json`.
+.. note:: If your processing is split into steps that should run on different machines (e.g., a GPU step and a CPU step), declare ``stages`` in ``service.json`` and claim tickets with ``<service_hash>:<stage>`` entries, e.g. ``-dssp-services-claim $GITHASH:gpu testlab gpu_1``. When a step is done, upload its results with ``-dssp-tickets-upload-files`` and pass the ticket on to the next stage with ``-dssp-tickets-stage-done``. The provider of a later stage gets these results with ``-dssp-tickets-download-stage``. See :ref:`refman_service_json`.
 
 Next, we will extract the layers identified by the different tags (target, source, source segmentation) from the workspace. We can list all of the layers with tags like this::
 
@@ -327,6 +351,28 @@ To extract the filenames of the specific layers::
     >> SOURCE_IMG=$(itksnap-wt -P -i $INPUT_WSP -llf Source)
     >> SOURCE_SEG=$(itksnap-wt -P -i $INPUT_WSP -llf SourceSeg)
 
+Reading the Job Parameters
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Our ``service.json`` declares one parameter, ``metric``. The values of all the parameters of the ticket, with defaults filled in for those that the user did not set, can be printed as a JSON object::
+
+    >> itksnap-wt -P -dssp-tickets-get-params $TICKET_ID
+    {"metric": "NCC"}
+
+In a Bash script it is easier to ask for one value at a time::
+
+    >> METRIC=$(itksnap-wt -P -dssp-tickets-get-param $TICKET_ID metric)
+    >> echo $METRIC
+    NCC
+
+The value is ``NCC``, the default, because we did not set the parameter when we submitted the ticket. A ticket can be submitted with parameters from the command line, by listing them after the service name. For a workspace whose layers already have the tags ``Target``, ``Source`` and ``SourceSeg``, this would be ``itksnap-wt -i tagged.itksnap -dss-tickets-create RegistrationExample metric=NMI``. The server rejects a parameter that the service does not declare, and a value that is not one of the choices.
+
+The ``greedy`` tool that we use below expects a patch radius after ``NCC``, so we translate the parameter into the option we will pass to it::
+
+    >> if [[ $METRIC == "NCC" ]]; then METRIC_OPT="NCC 8x8x8"; else METRIC_OPT=$METRIC; fi
+
+.. note:: These commands require ITK-SNAP 4.6.2 or later. If your ``itksnap-wt`` is older, set ``METRIC=NCC`` by hand and continue.
+
 Perform Image Registration
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -342,7 +388,7 @@ Next we will use `greedy <https://sites.google.com/view/greedyreg/about>`_, a to
 The above command first 'picks out' the layer with tag 'Source' and then prints its affine transform relative to the main image. The transform is a 4x4 identity matrix in our example. In the script below, we actually store the transform and use it to initialize affine registration, but here we will not do that since we know the transform is identity. Instead we will go ahead and just perform affine registration::
 
     >> AFFINE_MAT=$WORKDIR/affine.mat
-    >> greedy -d 3 -m NCC 8x8x8 -n 40x40x20 -a -i $TARGET_IMG $SOURCE_IMG -o $AFFINE_MAT -ia-identity
+    >> greedy -d 3 -m $METRIC_OPT -n 40x40x20 -a -i $TARGET_IMG $SOURCE_IMG -o $AFFINE_MAT -ia-identity
     Executing with the default number of threads: 8
     Noise on image 0 component 0: fixed = 0.224, moving = 0.22
     *************************************************
@@ -373,7 +419,7 @@ Check your "Results" page in the ITK-SNAP DSS dialog, and you will see this upda
 Now we can perform deformable registration::
 
     >> WARP=$WORKDIR/warp.nii.gz
-    >> greedy -d 3 -m NCC 8x8x8 -n 40x40x20 -i $TARGET_IMG $SOURCE_IMG -it $AFFINE_MAT -o $WARP
+    >> greedy -d 3 -m $METRIC_OPT -n 40x40x20 -i $TARGET_IMG $SOURCE_IMG -it $AFFINE_MAT -o $WARP
     Executing with the default number of threads: 8
     Noise on image 0 component 0: fixed = 0.224, moving = 0.21866
     LEVEL 1 of 3

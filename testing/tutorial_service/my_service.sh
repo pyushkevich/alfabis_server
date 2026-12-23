@@ -49,6 +49,15 @@ while [[ true ]]; do
   SOURCE_IMG=$(itksnap-wt -P -i $INPUT_WSP -llf Source)
   SOURCE_SEG=$(itksnap-wt -P -i $INPUT_WSP -llf SourceSeg)
 
+  # Read the image similarity metric that the user chose (a job parameter declared
+  # in service.json). This needs itksnap-wt 4.6.2 or later and a DSS server 0.4.0 or
+  # later. If the command fails, we go with the default
+  METRIC=$(itksnap-wt -P -dssp-tickets-get-param $TICKET_ID metric) || METRIC=NCC
+
+  # Greedy expects a patch radius after NCC
+  if [[ $METRIC == "NCC" ]]; then METRIC_OPT="NCC 8x8x8"; else METRIC_OPT=$METRIC; fi
+  itksnap-wt -dssp-tickets-log $TICKET_ID info "Registering with the $METRIC metric"
+
   # Extract the affine transformation from the input workspace
   INIT_AFFINE=$WORKDIR/init_affine.mat
   itksnap-wt -i $INPUT_WSP -layers-pick-by-tag Source -props-get-transform \
@@ -57,7 +66,7 @@ while [[ true ]]; do
   # Perform affine registration
   AFFINE_MAT=$WORKDIR/affine.mat
   AFFINE_OUTPUT=$WORKDIR/affine_reg_output.txt
-  greedy -d 3 -m NCC 8x8x8 -n 40x40x20 -a \
+  greedy -d 3 -m $METRIC_OPT -n 40x40x20 -a \
     -i $TARGET_IMG $SOURCE_IMG -o $AFFINE_MAT -ia $INIT_AFFINE \
     > $AFFINE_OUTPUT 2>&1
 
@@ -78,14 +87,14 @@ while [[ true ]]; do
   # Perform deformable registration
   WARP=$WORKDIR/warp.nii.gz
   DEFORMABLE_OUTPUT=$WORKDIR/deformable_reg_output.txt
-  greedy -d 3 -m NCC 8x8x8 -n 40x40x20 -i $TARGET_IMG $SOURCE_IMG -it $AFFINE_MAT -o $WARP \
+  greedy -d 3 -m $METRIC_OPT -n 40x40x20 -i $TARGET_IMG $SOURCE_IMG -it $AFFINE_MAT -o $WARP \
     > $DEFORMABLE_OUTPUT 2>&1
 
   # Attach the output to the log
   itksnap-wt -dssp-tickets-attach $TICKET_ID "Deformable output" $DEFORMABLE_OUTPUT text/plain
 
   # Check that registration succeeded
-  if [[ ! -f $AFFINE_MAT ]]; then
+  if [[ ! -f $WARP ]]; then
     itksnap-wt -dssp-tickets-fail $TICKET_ID "Deformable registration failed"
     continue
   fi
